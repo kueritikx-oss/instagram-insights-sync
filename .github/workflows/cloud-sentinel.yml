@@ -114,7 +114,11 @@ jobs:
           #   ステータス列/エラー列/日付/時刻はヘッダー行1-3から名前検出(列番号ハードコード禁止)
           try:
               sa_path = "auth/service_account.json"
-              if not (os.path.exists(sa_path) and os.path.getsize(sa_path) > 0):
+              # 2026-12-21 タイキ決定（W49判断シート6=A）: X を意図して止めている間は判定しない。
+              #   止めの印＝リポジトリ直下の X_PAUSED（X を再開する時はこのファイルを消す）
+              if os.path.exists("X_PAUSED"):
+                  notes.append("X生存確認: 意図停止中（X_PAUSED）→skip")
+              elif not (os.path.exists(sa_path) and os.path.getsize(sa_path) > 0):
                   notes.append("X生存確認: service accountなし→skip")
               else:
                   from google.auth.transport.requests import Request as _GARequest
