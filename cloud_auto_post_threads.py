@@ -106,6 +106,8 @@ MAX_RETRIES = 3
 MAX_TRANSIENT_RETRIES = 12  # transientエラーは次のcronサイクルで再試行（IG版 cloud_auto_post.py と同一設計）
 CONTAINER_POLL_MAX_SEC = 120  # コンテナ処理待ち最大秒
 CONTAINER_POLL_INTERVAL = 5   # ポーリング間隔（秒）
+PUBLISH_RETRY_WAITS = (10, 20, 30)  # threads_publish が400の時に、同じコンテナで呼び直すまでの秒数
+RETRY_WINDOW_MINUTES = 360  # 1度失敗した投稿(retry)を拾い直す範囲。実行間隔が2〜5時間空くため通常の枠より広く取る
 POST_GAP_SECONDS = 30         # 投稿間のクールダウン
 DAILY_POST_LIMIT = int(os.environ.get("THREADS_DAILY_LIMIT", "5"))
 CHAIN_REPLY_DELAY = 8         # スレッドチェーン間の遅延（秒）
@@ -388,21 +390,46 @@ def poll_container_status(token: str, container_id: str) -> str:
     raise RuntimeError(f"Container {container_id} poll timeout ({CONTAINER_POLL_MAX_SEC}s)")
 
 
+def _graph_error_text(resp) -> str:
+    """Graph API のエラー本文を1行にする（raise_for_status は理由を捨てるため）"""
+    try:
+        err = resp.json().get("error", {})
+        return (
+            f"threads_publish {resp.status_code} "
+            f"code={err.get('code')} subcode={err.get('error_subcode')} "
+            f"is_transient={err.get('is_transient')} {err.get('message', '')} "
+            f"{err.get('error_user_msg') or ''}"
+        ).strip()
+    except Exception:
+        return f"threads_publish {resp.status_code} (エラー本文なし)"
+
+
 def publish_container(token: str, user_id: str, container_id: str) -> str:
     """コンテナを公開
 
     2026-07-19 fix: publish が 400 を返しても、コンテナが実は公開済み
     (status=PUBLISHED / permalink取得可) なら成功として container_id を返す。
     「公開済みなのにfailed→retry→重複公開」の再発防止ガード。
+
+    2026-12-22 fix: 400 が1回返っただけで投稿を失敗にしていた（T-540）。
+    コンテナの用意が Meta 側で行き渡る前に公開を呼ぶと 400 になることがあるので、
+    同じコンテナのまま間を空けて呼び直す。コンテナは1度しか公開できないため、
+    呼び直しで二重に公開されることはない。だめだった時は理由を残す。
     """
-    resp = requests.post(
-        f"{THREADS_API_BASE}/{user_id}/threads_publish",
-        data={
-            "creation_id": container_id,
-            "access_token": token,
-        },
-    )
-    if resp.status_code == 400:
+    last_error = ""
+    for attempt, wait in enumerate((*PUBLISH_RETRY_WAITS, None), start=1):
+        resp = requests.post(
+            f"{THREADS_API_BASE}/{user_id}/threads_publish",
+            data={
+                "creation_id": container_id,
+                "access_token": token,
+            },
+        )
+        if resp.status_code != 400:
+            resp.raise_for_status()
+            return resp.json()["id"]
+
+        last_error = _graph_error_text(resp)
         chk = requests.get(
             f"{THREADS_API_BASE}/{container_id}",
             params={"fields": "id,status,permalink", "access_token": token},
@@ -412,8 +439,10 @@ def publish_container(token: str, user_id: str, container_id: str) -> str:
             if d.get("status") == "PUBLISHED" or d.get("permalink"):
                 print(f"   ⚠️ publish 400だがコンテナは公開済み → 成功扱い ({container_id})")
                 return container_id
-    resp.raise_for_status()
-    return resp.json()["id"]
+        if wait is not None:
+            print(f"   ⚠️ {last_error} → {wait}秒後に呼び直し ({attempt}/{len(PUBLISH_RETRY_WAITS)})")
+            time.sleep(wait)
+    raise RuntimeError(last_error)
 
 
 def get_thread_permalink(token: str, media_id: str) -> str:
@@ -591,7 +620,9 @@ def find_ready_posts(service, now: datetime, window_minutes: int) -> list:
             # スケジュール日時がない場合はスキップ
             continue
 
-        if is_within_window(scheduled, now, window_minutes):
+        # 1度失敗した投稿は通常の枠を過ぎても拾い直す（次の実行が枠の外になり、二度と出なくなるのを防ぐ）
+        row_window = max(window_minutes, RETRY_WINDOW_MINUTES) if status == "retry" else window_minutes
+        if is_within_window(scheduled, now, row_window):
             ready.append({
                 "row": actual_row,
                 "data": row,
