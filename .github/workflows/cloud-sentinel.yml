@@ -326,6 +326,8 @@ jobs:
                   # 2.8) note公開予定: 公開日時が過去(直近24h窓)なのに note URL が空 = 自動公開の失敗
                   #   実シートのステータス値は 執筆予定/執筆完了/公開済み/保留 で「公開予定」は
                   #   公開日+時間列で表現される。保留のみ対象外。古い行の恒久アラート化を防ぐため24h窓。
+                  #   自動公開を意図して止めている間は、予定日が残っていても問題にしない。
+                  #   止めの印＝リポジトリ直下の NOTE_PAUSED（note を再開する時はこのファイルを消す）
                   try:
                       note_sheet_id = "1gIW_SCigwa5wFPnQVRoFM3EhOaYC3aC_DtkMbqK8gRw"
                       vals = sheets_values(note_sheet_id, "'記事一覧'!A1:AC")
@@ -354,7 +356,9 @@ jobs:
                                       published_recent += 1
                                   else:
                                       unpublished.append(cell2(r, c_num))
-                          if unpublished:
+                          if os.path.exists("NOTE_PAUSED"):
+                              notes.append(f"note公開: 意図停止中（NOTE_PAUSED・予定日を過ぎた未公開{len(unpublished)}件）→skip")
+                          elif unpublished:
                               problems.append(
                                   f"note: 公開予定なのに未公開{len(unpublished)}件 "
                                   f"(#{' #'.join(unpublished[:5])}) — note_api_publisher/LaunchAgentを確認"
