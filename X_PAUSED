@@ -1,2 +1,2 @@
 X自動投稿は 2026-11-28 にタイキのOKで停止中（メイン側の印: _ログ/x_viral_X_PAUSED）。
-このファイルがある間、cloud-sentinel.yml は X の生存確認を飛ばす。X を再開する時はこのファイルを消す。
+2026-12-23 タイキ決定: X (@tackey_clear) は実Chrome標準「予約投稿」運用に一本化し、ロック防止のため X_PAUSED がある間は cloud-sentinel.yml だけでなく cloud_auto_post_x.py / sync_x_insights.py の twikit 通信も完全停止する。
