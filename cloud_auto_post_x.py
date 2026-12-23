@@ -15,15 +15,6 @@ Usage:
     python3 cloud_auto_post_x.py --dry-run
 """
 
-# ── twikit v2.3.3 モンキーパッチ (Issue #408) ──────────────────────
-# ClientTransaction の正規表現が壊れているため、import前にパッチ適用
-import re as _re
-_tx_mod = __import__('twikit.x_client_transaction.transaction', fromlist=['ClientTransaction'])
-_tx_mod.ON_DEMAND_FILE_REGEX = _re.compile(
-    r""",(\d+):["']ondemand\.s["']""", flags=(_re.VERBOSE | _re.MULTILINE))
-_tx_mod.ON_DEMAND_HASH_PATTERN = r',{}:"([0-9a-f]+)"'
-_tx_mod.INDICES_REGEX = _re.compile(r"\[(\d+)\],\s*16")
-
 class XAccountLocked(Exception):
     """Xがアカウントを一時ロック中（x.com が /account/access へ飛ばす）。
 
@@ -42,76 +33,82 @@ class XTweetNotCreated(Exception):
     """
 
 
-async def _patched_get_indices(self, home_page_response, session, headers):
-    key_byte_indices = []
-    response = self.validate_response(home_page_response) or self.home_page_response
-    response_str = str(response)
-    if "/account/access" in response_str and len(response_str) < 5000:
-        raise XAccountLocked(
-            "X account is locked (x.com redirects to /account/access). "
-            "Xにログインしてロックを解除してください")
-    on_demand_file = _tx_mod.ON_DEMAND_FILE_REGEX.search(response_str)
-    if on_demand_file:
-        idx = on_demand_file.group(1)
-        hash_regex = _re.compile(_tx_mod.ON_DEMAND_HASH_PATTERN.format(idx))
-        hash_match = hash_regex.search(response_str)
-        if hash_match:
-            url = f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{hash_match.group(1)}a.js"
-            resp = await session.request(method="GET", url=url, headers=headers)
-            for item in _tx_mod.INDICES_REGEX.finditer(str(resp.text)):
-                key_byte_indices.append(item.group(1))
-    if not key_byte_indices:
-        # 次に壊れた時に原因が分かるよう、トップページの様子を添える
-        raise Exception(
-            "Couldn't get KEY_BYTE indices "
-            f"(home={len(response_str)}B, ondemand.s={'yes' if on_demand_file else 'no'})")
-    key_byte_indices = list(map(int, key_byte_indices))
-    return key_byte_indices[0], key_byte_indices[1:]
+# ── twikit v2.3.3 モンキーパッチ (Issue #408) ──────────────────────
+# ClientTransaction の正規表現が壊れているため、import前にパッチ適用
+# ※ X_PAUSED による完全停止モードでは twikit 未導入環境でも正常スキップできるよう保護
+import re as _re
+try:
+    _tx_mod = __import__('twikit.x_client_transaction.transaction', fromlist=['ClientTransaction'])
+    _tx_mod.ON_DEMAND_FILE_REGEX = _re.compile(
+        r""",(\d+):["']ondemand\.s["']""", flags=(_re.VERBOSE | _re.MULTILINE))
+    _tx_mod.ON_DEMAND_HASH_PATTERN = r',{}:"([0-9a-f]+)"'
+    _tx_mod.INDICES_REGEX = _re.compile(r"\[(\d+)\],\s*16")
 
-_tx_mod.ClientTransaction.get_indices = _patched_get_indices
+    async def _patched_get_indices(self, home_page_response, session, headers):
+        key_byte_indices = []
+        response = self.validate_response(home_page_response) or self.home_page_response
+        response_str = str(response)
+        if "/account/access" in response_str and len(response_str) < 5000:
+            raise XAccountLocked(
+                "X account is locked (x.com redirects to /account/access). "
+                "Xにログインしてロックを解除してください")
+        on_demand_file = _tx_mod.ON_DEMAND_FILE_REGEX.search(response_str)
+        if on_demand_file:
+            idx = on_demand_file.group(1)
+            hash_regex = _re.compile(_tx_mod.ON_DEMAND_HASH_PATTERN.format(idx))
+            hash_match = hash_regex.search(response_str)
+            if hash_match:
+                url = f"https://abs.twimg.com/responsive-web/client-web/ondemand.s.{hash_match.group(1)}a.js"
+                resp = await session.request(method="GET", url=url, headers=headers)
+                for item in _tx_mod.INDICES_REGEX.finditer(str(resp.text)):
+                    key_byte_indices.append(item.group(1))
+        if not key_byte_indices:
+            raise Exception(
+                "Couldn't get KEY_BYTE indices "
+                f"(home={len(response_str)}B, ondemand.s={'yes' if on_demand_file else 'no'})")
+        key_byte_indices = list(map(int, key_byte_indices))
+        return key_byte_indices[0], key_byte_indices[1:]
 
-# ── twikit v2.3.3 User モンキーパッチ ──────────────────────────────
-# Xの新GraphQL応答は name/screen_name/created_at 等を legacy から
-# core/avatar/location へ移動しており、twikit の User.__init__ が
-# KeyError で落ちる（client.user() / get_user_tweets 全滅）。
-# 新形式のフィールドを旧 legacy へ吸い上げ + 欠落キーにデフォルトを
-# 補ってから元の __init__ を呼ぶ。
-from twikit.user import User as _TwikitUser
-_orig_user_init = _TwikitUser.__init__
+    _tx_mod.ClientTransaction.get_indices = _patched_get_indices
 
-def _defensive_user_init(self, client, data):
-    data = dict(data or {})
-    legacy = dict(data.get('legacy') or {})
-    core = data.get('core') or {}
-    for k in ('created_at', 'name', 'screen_name'):
-        legacy.setdefault(k, core.get(k, ''))
-    legacy.setdefault(
-        'profile_image_url_https', (data.get('avatar') or {}).get('image_url'))
-    legacy.setdefault(
-        'location', (data.get('location') or {}).get('location', ''))
-    legacy.setdefault(
-        'description', (data.get('profile_bio') or {}).get('description', ''))
-    entities = legacy.setdefault('entities', {})
-    desc_ent = entities.setdefault('description', {})
-    desc_ent.setdefault('urls', [])
-    _defaults = {
-        'pinned_tweet_ids_str': [], 'verified': False,
-        'possibly_sensitive': False, 'can_dm': None, 'can_media_tag': None,
-        'want_retweets': None, 'default_profile': None,
-        'default_profile_image': None, 'has_custom_timelines': None,
-        'followers_count': None, 'fast_followers_count': None,
-        'normal_followers_count': None, 'friends_count': None,
-        'favourites_count': None, 'listed_count': None, 'media_count': None,
-        'statuses_count': None, 'is_translator': None,
-        'translator_type': None, 'withheld_in_countries': [],
-    }
-    for k, v in _defaults.items():
-        legacy.setdefault(k, v)
-    data.setdefault('is_blue_verified', False)
-    data['legacy'] = legacy
-    _orig_user_init(self, client, data)
+    from twikit.user import User as _TwikitUser
+    _orig_user_init = _TwikitUser.__init__
 
-_TwikitUser.__init__ = _defensive_user_init
+    def _defensive_user_init(self, client, data):
+        data = dict(data or {})
+        legacy = dict(data.get('legacy') or {})
+        core = data.get('core') or {}
+        for k in ('created_at', 'name', 'screen_name'):
+            legacy.setdefault(k, core.get(k, ''))
+        legacy.setdefault(
+            'profile_image_url_https', (data.get('avatar') or {}).get('image_url'))
+        legacy.setdefault(
+            'location', (data.get('location') or {}).get('location', ''))
+        legacy.setdefault(
+            'description', (data.get('profile_bio') or {}).get('description', ''))
+        entities = legacy.setdefault('entities', {})
+        desc_ent = entities.setdefault('description', {})
+        desc_ent.setdefault('urls', [])
+        _defaults = {
+            'pinned_tweet_ids_str': [], 'verified': False,
+            'possibly_sensitive': False, 'can_dm': None, 'can_media_tag': None,
+            'want_retweets': None, 'default_profile': None,
+            'default_profile_image': None, 'has_custom_timelines': None,
+            'followers_count': None, 'fast_followers_count': None,
+            'normal_followers_count': None, 'friends_count': None,
+            'favourites_count': None, 'listed_count': None, 'media_count': None,
+            'statuses_count': None, 'is_translator': None,
+            'translator_type': None, 'withheld_in_countries': [],
+        }
+        for k, v in _defaults.items():
+            legacy.setdefault(k, v)
+        data.setdefault('is_blue_verified', False)
+        data['legacy'] = legacy
+        _orig_user_init(self, client, data)
+
+    _TwikitUser.__init__ = _defensive_user_init
+except ModuleNotFoundError:
+    _tx_mod = None
 # ── パッチ終了 ──────────────────────────────────────────────────────
 
 import argparse
@@ -125,12 +122,18 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import httpx
-from twikit import Client as TwikitClient
-from twikit.errors import (
-    TooManyRequests, Unauthorized, Forbidden,
-    TwitterException, DuplicateTweet,
-)
+try:
+    import httpx
+    from twikit import Client as TwikitClient
+    from twikit.errors import (
+        TooManyRequests, Unauthorized, Forbidden,
+        TwitterException, DuplicateTweet,
+    )
+except ModuleNotFoundError:
+    httpx = None  # type: ignore
+    class TwikitClient:  # type: ignore
+        pass
+    TooManyRequests = Unauthorized = Forbidden = TwitterException = DuplicateTweet = Exception  # type: ignore
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -283,11 +286,20 @@ def get_col_value(row_data, col_idx):
 
 # ── twikit 認証 ──────────────────────────────────────────────────────
 
+X_PAUSED_FILE = Path(__file__).resolve().parent / "X_PAUSED"
+
+
+def is_x_paused() -> bool:
+    return X_PAUSED_FILE.exists() or os.environ.get("X_AUTOPOST", "").strip().lower() == "off"
+
+
 async def get_twikit_client() -> TwikitClient:
     """Cookie認証でtwikit Clientを初期化。
     CI: TWITTER_COOKIES env var (JSON string)
     ローカル: x_twikit_cookies.json
     """
+    if is_x_paused():
+        raise RuntimeError("X_PAUSED が有効なため twikit クライアントの初期化は遮断されています")
     client = TwikitClient('ja')
 
     # 1. 環境変数（GitHub Actions）
@@ -959,6 +971,10 @@ async def async_main(args):
     print(f"🐦 X自動投稿 (twikit) - {now.strftime('%Y-%m-%d %H:%M:%S')} JST")
     print(f"   Window: {args.window}min | DryRun: {args.dry_run}")
     print()
+
+    if is_x_paused():
+        print("⏸️ X (@tackey_clear) は実Chrome標準予約運用中のため、ロック防止によりtwikit通信を完全停止しています (X_PAUSED)")
+        return
 
     # バリデーション
     if not X_SPREADSHEET_ID or "PLACEHOLDER" in X_SPREADSHEET_ID:

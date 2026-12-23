@@ -46,6 +46,7 @@ from cloud_auto_post_x import (
     get_own_user_id,
     get_sheets_service,
     get_twikit_client,
+    is_x_paused,
     parse_schedule_time,
     save_cookies,
     snowflake_to_datetime,
@@ -229,6 +230,10 @@ async def async_main(args) -> int:
     print(f"📊 Xメトリクス同期 (twikit) - {now.strftime('%Y-%m-%d %H:%M:%S')} JST")
     print(f"   DryRun: {args.dry_run}")
     print()
+
+    if is_x_paused():
+        print("⏸️ X (@tackey_clear) は実Chrome標準予約運用中のため、ロック防止によりtwikitメトリクス同期を完全停止しています (X_PAUSED)")
+        return 0
 
     service = get_sheets_service()
     cols = resolve_columns(service)
