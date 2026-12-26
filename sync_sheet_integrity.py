@@ -25,6 +25,8 @@ from google.oauth2 import service_account
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 
+from sheet_dates import iso, parse_sheet_date, split_sheet_date
+
 # ── 設定 ────────────────────────────────────────────
 GRAPH_API_BASE = "https://graph.facebook.com/v21.0"
 SHEET_ID = "1xtEaMoZSWqrz7Z_fROS9QKgIHX3cydscVqLhQPckORg"
@@ -164,7 +166,8 @@ def parse_instagram_posts(posts):
             "caption": caption,
             "timestamp": ts_str,
             "jst": jst_dt,
-            "jst_date": jst_dt.strftime("%-m/%-d") if jst_dt else "",
+            # 表に書く値。年を落とすと1月の投稿が前の年の日付になるため、年まで入れる
+            "jst_date": iso(jst_dt) if jst_dt else "",
             "jst_time": jst_dt.strftime("%-H:%M") if jst_dt else "",
             "likes": p.get("like_count", 0),
             "comments": p.get("comments_count", 0),
@@ -188,6 +191,30 @@ def read_sheet_data(sheets_service):
     return rows
 
 
+def read_date_values(sheets_service):
+    """A列を値のまま読む（見た目は「1/1」でも、値には年が入っている）"""
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(
+            spreadsheetId=SHEET_ID,
+            range=f"{SHEET_NAME}!A{DATA_START_ROW}:A1000",
+            valueRenderOption="UNFORMATTED_VALUE",
+        )
+        .execute()
+    )
+    return [r[0] if r else "" for r in result.get("values", [])]
+
+
+def same_sheet_date(date_val, jst_dt):
+    """セルの日付が投稿日と同じか。セルに年が無ければ月日だけで比べる"""
+    parts = split_sheet_date(date_val)
+    if not parts:
+        return False
+    year, month, day = parts
+    return (month, day) == (jst_dt.month, jst_dt.day) and year in (None, jst_dt.year)
+
+
 def cell_ref(col_idx, row_1based):
     """カラムインデックス(0-indexed)と行番号(1-indexed)からA1表記を生成"""
     col_letter = chr(65 + col_idx) if col_idx < 26 else chr(64 + col_idx // 26) + chr(65 + col_idx % 26)
@@ -202,9 +229,10 @@ def get_cell(row, col_idx):
 
 
 # ── 整合性チェック & 修正 ───────────────────────────
-def check_and_fix(sheet_rows, ig_posts):
+def check_and_fix(sheet_rows, ig_posts, date_values=None):
     """
     スプレッドシートとInstagram投稿を突合し、修正データを生成。
+    date_values: read_date_values() の結果。投稿済みの行の年まで照合するために使う。
     戻り値: (updates_list, summary_dict)
     """
     updates = []
@@ -226,6 +254,7 @@ def check_and_fix(sheet_rows, ig_posts):
         summary["checked"] += 1
         url_raw = get_cell(row, COL_URL)
         date_val = get_cell(row, COL_DATE)
+        date_raw = date_values[i] if date_values and i < len(date_values) else date_val
         # URLを正規化
         url_clean = ""
         if url_raw:
@@ -236,7 +265,7 @@ def check_and_fix(sheet_rows, ig_posts):
             ig = ig_posts[url_clean]
 
             # 日付・時刻がInstagramと異なる
-            if ig["jst_date"] and date_val and ig["jst_date"] != date_val:
+            if ig["jst"] and date_val and not same_sheet_date(date_raw, ig["jst"]):
                 summary["date_fixed"] += 1
                 summary["details"].append(
                     f"#{post_num} (Row{sheet_row}): 日付修正 {date_val} → {ig['jst_date']}"
@@ -293,28 +322,23 @@ def check_and_fix(sheet_rows, ig_posts):
                 # 本当に未投稿 → 日付が過去なら日付をクリア
                 # ただし当日の投稿は絶対に消さない（時刻がまだ来ていない可能性）
                 # 翌日 00:00 JST を過ぎて初めて「未投稿」と判定する
-                try:
-                    # 日付パース（M/D形式）
-                    month, day = date_val.split("/")
-                    post_date = datetime(2026, int(month), int(day), tzinfo=JST)
-                    now = datetime.now(JST)
-                    # 投稿予定日の翌日 00:00 JST を過ぎたら未投稿と判定
-                    deadline = post_date + timedelta(days=1)
-                    if now >= deadline:
-                        summary["unposted_cleared"] += 1
-                        summary["details"].append(
-                            f"#{post_num} (Row{sheet_row}): 未投稿 → 日付クリア (予定: {date_val})"
-                        )
-                        updates.append({
-                            "range": cell_ref(COL_DATE, sheet_row),
-                            "values": [[""]],
-                        })
-                        updates.append({
-                            "range": cell_ref(COL_TIME, sheet_row),
-                            "values": [[""]],
-                        })
-                except (ValueError, IndexError):
-                    pass
+                # 値の年と、今日にいちばん近い年の両方で読み、どちらかが今日以降なら消さない
+                # （半年より先の予約も、12月に「1/1」とだけ打って値が今年になった予約も残す）
+                readings = [d for d in map(parse_sheet_date, (date_raw, date_val)) if d]
+                post_date = max(readings) if readings else None
+                if post_date and datetime.now(JST).date() > post_date:
+                    summary["unposted_cleared"] += 1
+                    summary["details"].append(
+                        f"#{post_num} (Row{sheet_row}): 未投稿 → 日付クリア (予定: {date_val})"
+                    )
+                    updates.append({
+                        "range": cell_ref(COL_DATE, sheet_row),
+                        "values": [[""]],
+                    })
+                    updates.append({
+                        "range": cell_ref(COL_TIME, sheet_row),
+                        "values": [[""]],
+                    })
 
         # ── Case 3: URLあり + Instagramに存在しない → 警告のみ ──
         elif url_clean and url_clean not in ig_posts:
@@ -356,9 +380,10 @@ def main():
 
     ig_posts = parse_instagram_posts(ig_raw)
     sheet_rows = read_sheet_data(sheets_service)
+    date_values = read_date_values(sheets_service)
 
     # 整合性チェック
-    updates, summary = check_and_fix(sheet_rows, ig_posts)
+    updates, summary = check_and_fix(sheet_rows, ig_posts, date_values)
 
     # 結果表示
     print()

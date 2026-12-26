@@ -33,6 +33,8 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
+from sheet_dates import iso, real_dates
+
 
 # ========== システムブラウザ強制（Google WebView拒否対策） ==========
 import contextlib, webbrowser as _wb
@@ -328,17 +330,18 @@ def find_row_by_date(
 def find_row_by_week_start(
     sheets_service, sheet_id: str, tab_name: str, week_start: datetime,
 ) -> Optional[int]:
-    """A列の週開始日（'M/D' or 'M/D'）からマッチする行を返す"""
+    """A列の週開始日からマッチする行を返す。
+
+    見た目の「1/4」で比べると、2027年の週が2022年の行（同じ月日）に当たって上書きするため、
+    値の年まで見て比べる。
+    """
     resp = sheets_service.spreadsheets().values().get(
         spreadsheetId=sheet_id, range=f"'{tab_name}'!A:A",
+        valueRenderOption="UNFORMATTED_VALUE",
     ).execute(num_retries=SHEETS_API_RETRIES)
-    values = resp.get("values", [])
-    target_str = format_weekly_date(week_start)
-    for i, row in enumerate(values):
-        if not row:
-            continue
-        cell = row[0].strip()
-        if cell == target_str:
+    dates = real_dates([row[0] if row else "" for row in resp.get("values", [])])
+    for i, d in enumerate(dates):
+        if d and (d.year, d.month, d.day) == (week_start.year, week_start.month, week_start.day):
             return i + 1
     return None
 
@@ -752,8 +755,8 @@ def write_to_weekly_sheet(
         # 新規行を追加
         week_end = week_start + timedelta(days=6)
         new_row = [""] * 32
-        new_row[0] = format_weekly_date(week_start)
-        new_row[1] = format_weekly_date(week_end)
+        new_row[0] = iso(week_start)
+        new_row[1] = iso(week_end)
         new_row[6] = "7"  # 日数
         new_row[WEEKLY_COL_VIEWS] = weekly_data.get("views_total", 0)
         new_row[WEEKLY_COL_REACH_TOTAL] = weekly_data.get("reach_total", 0)

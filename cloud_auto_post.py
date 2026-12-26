@@ -30,6 +30,7 @@ _UTILS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _UTILS_DIR not in sys.path:
     sys.path.insert(0, _UTILS_DIR)
 from instagram_sheet_metadata import build_metadata_fixes  # noqa: E402
+from sheet_dates import nearest_year  # noqa: E402
 
 # ルート utils/ を sys.path に追加 (sheet_column_map / discord_notify 共通)
 _ROOT_UTILS = os.path.expanduser("~/Projects/事業/utils")
@@ -707,8 +708,10 @@ def _parse_date_to_ymd(date_val) -> Optional[Tuple[int, int, int]]:
         if len(parts) == 3 and len(parts[2]) == 4:
             return int(parts[2]), int(parts[0]), int(parts[1])
         if len(parts) == 2:
-            y = datetime.now(JST).year
-            return y, int(parts[0]), int(parts[1])
+            # 年なしは今日にいちばん近い年（12/31の出そびれを1/1に拾う・1月の予約を過去と読まない）
+            month, day = int(parts[0]), int(parts[1])
+            y = nearest_year(month, day)
+            return (y, month, day) if y else None
     except (ValueError, IndexError):
         pass
     return None
