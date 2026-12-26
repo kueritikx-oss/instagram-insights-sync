@@ -35,6 +35,7 @@ from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
+from sheet_dates import parse_sheet_date
 from sheet_column_map import (
     build_ext_metric_map,
     build_metric_map,
@@ -247,10 +248,10 @@ class MediaInfo:
     media_type: str      # IMAGE, VIDEO, CAROUSEL_ALBUM
 
 
-def parse_sheet_datetime(date_str: str, time_str: str, default_year: int = 2026) -> Optional[datetime]:
+def parse_sheet_datetime(date_str: str, time_str: str) -> Optional[datetime]:
     """
     シートの「日付」「時刻」文字列から投稿日時 (UTC) を推定する。
-    日付例: '3/9 月', '3/10 火' → 月/日を抽出。
+    日付例: '3/9 月', '3/10 火', '2027-01-01'。年が無ければ今日にいちばん近い年とみなす。
     時刻例: '21:22' または '2230'（コロンなし4桁）→ 時・分を抽出。
     """
     if not date_str:
@@ -258,11 +259,9 @@ def parse_sheet_datetime(date_str: str, time_str: str, default_year: int = 2026)
     if not time_str:
         time_str = "12:00"
 
-    m = re.search(r"(\d{1,2})/(\d{1,2})", date_str)
-    if not m:
+    day = parse_sheet_date(date_str)
+    if not day:
         return None
-    month = int(m.group(1))
-    day = int(m.group(2))
 
     m2 = re.search(r"(\d{1,2}):(\d{2})", time_str)
     if m2:
@@ -276,7 +275,7 @@ def parse_sheet_datetime(date_str: str, time_str: str, default_year: int = 2026)
         minute = int(m3.group(2))
 
     try:
-        dt_jst = datetime(default_year, month, day, hour, minute, tzinfo=JST)
+        dt_jst = datetime(day.year, day.month, day.day, hour, minute, tzinfo=JST)
     except ValueError:
         return None
     return dt_jst.astimezone(timezone.utc)

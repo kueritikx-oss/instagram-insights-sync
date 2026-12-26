@@ -37,6 +37,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
+from sheet_dates import real_dates
+
 # ── 認証 ──────────────────────────────────────────────────────
 _auth_dir = os.environ.get(
     "INSTAGRAM_INSIGHTS_GOOGLE_AUTH_DIR",
@@ -303,23 +305,6 @@ def cell(row: list, idx: Optional[int]) -> str:
     return ""
 
 
-def parse_date(date_str: str) -> Optional[datetime]:
-    date_str = date_str.strip()
-    if not date_str:
-        return None
-    # "3/9 月" → "3/9"
-    date_str = re.sub(r"\s*[月火水木金土日]$", "", date_str)
-    for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%m/%d", "%m月%d日"):
-        try:
-            d = datetime.strptime(date_str, fmt)
-            if d.year == 1900:
-                d = d.replace(year=2026)
-            return d
-        except ValueError:
-            continue
-    return None
-
-
 def pct_rank(value: float, sorted_vals: List[float]) -> int:
     """上位何%かを返す (1=最上位)"""
     if not sorted_vals:
@@ -382,12 +367,19 @@ def read_all_posts(service) -> List[dict]:
         range=f"'{POSTDATA_SHEET_NAME}'!A{DATA_START_ROW}:CT",
     ).execute()
     raw = result.get("values", [])
+    # 見た目の「1/1」には年が無いので、年は値から取る
+    date_col = service.spreadsheets().values().get(
+        spreadsheetId=POSTDATA_SHEET_ID,
+        range=f"'{POSTDATA_SHEET_NAME}'!A{DATA_START_ROW}:A",
+        valueRenderOption="UNFORMATTED_VALUE",
+    ).execute().get("values", [])
+    dates = real_dates([r[0] if r else "" for r in date_col])
     posts = []
     for i, row in enumerate(raw):
         date_str = cell(row, COL_DATE)
-        dt = parse_date(date_str)
-        if not dt:
+        if i >= len(dates) or not dates[i]:
             continue
+        dt = datetime.combine(dates[i], datetime.min.time())
         reach_1d = safe_int(cell(row, COL_1D_REACH))
         if not reach_1d:
             continue

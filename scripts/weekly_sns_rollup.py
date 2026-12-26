@@ -47,6 +47,9 @@ from pathlib import Path
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from sheet_dates import nearest_year, real_dates  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 JST = timezone(timedelta(hours=9))
 
@@ -54,6 +57,8 @@ JST = timezone(timedelta(hours=9))
 WEEKLY_SHEET = "12fghSF68JkhgqSvPmCa_nGeSXowRizo2MtRz4WyeXyo"  # 🔴SNS週ごとデータ
 IG_SHEET = "1xtEaMoZSWqrz7Z_fROS9QKgIHX3cydscVqLhQPckORg"      # Instagram投稿毎データ
 KPI_SHEET = "14IUZeZJPjP6CcpmQQZ6NRg6Vi1_CUIJL2hQ0tU-i_LE"     # ファネルKPI日ごとデータ
+KPI_ROWS = "A1700:BF"   # 2025-11-13 から最後の行まで（以前は2200行＝2027-03-28で切れていた）
+KPI_DATES = "A1700:A"
 THREADS_SHEET = "1hdBlZBn9s688f1ZwkTiO3suY27tJEHtXMEPkopLdBNI"
 X_SHEET = "1rHnDoMHUK_K0_f7MLxHltiU6Y2ATsz3ztKwdf2Zg8Hc"
 NOTE_SHEET = "1gIW_SCigwa5wFPnQVRoFM3EhOaYC3aC_DtkMbqK8gRw"
@@ -95,7 +100,8 @@ def sheets_service():
 
 
 # ================================================================ 共通ヘルパー
-def get_values(svc, sheet_id: str, rng: str, retries: int = 3) -> list[list[str]]:
+def get_values(svc, sheet_id: str, rng: str, retries: int = 3,
+               render: str = "FORMATTED_VALUE") -> list[list]:
     """values().get() をtransient障害(socket timeout/5xx)に対して自動リトライ。"""
     import time
 
@@ -104,7 +110,7 @@ def get_values(svc, sheet_id: str, rng: str, retries: int = 3) -> list[list[str]
         try:
             return (
                 svc.spreadsheets().values()
-                .get(spreadsheetId=sheet_id, range=rng)
+                .get(spreadsheetId=sheet_id, range=rng, valueRenderOption=render)
                 .execute()
                 .get("values", [])
             )
@@ -116,6 +122,15 @@ def get_values(svc, sheet_id: str, rng: str, retries: int = 3) -> list[list[str]
                       f"({type(exc).__name__}) {wait}s待機: {rng}", file=sys.stderr)
                 time.sleep(wait)
     raise last_exc  # type: ignore[misc]
+
+
+def get_dates(svc, sheet_id: str, rng: str) -> list[datetime | None]:
+    """日付の列だけを値で読む。見た目の「1/1」「3/28 日」には年が無く、年は値にしか無い。"""
+    raw = get_values(svc, sheet_id, rng, render="UNFORMATTED_VALUE")
+    return [
+        datetime(d.year, d.month, d.day, tzinfo=JST) if d else None
+        for d in real_dates([r[0] if r else "" for r in raw])
+    ]
 
 
 def find_col(header_rows: list[list[str]], candidates: list[str]) -> int | None:
@@ -148,7 +163,7 @@ def parse_date(v) -> datetime | None:
         try:
             d = datetime.strptime(s, fmt)
             if d.year == 1900:  # %m/%d
-                d = d.replace(year=datetime.now(JST).year)
+                d = d.replace(year=nearest_year(d.month, d.day) or d.year)
             return d.replace(tzinfo=JST)
         except ValueError:
             continue
@@ -680,20 +695,21 @@ def sync_ig_partial(svc, dry_run: bool) -> None:
     c_date = find_col(hdr, ["日付"]) or 0
     c_cta = find_col(hdr, ["投稿種別"])
     rows = get_values(svc, IG_SHEET, "'Instagram投稿毎データ'!A4:H1000")
+    c = col_letter(c_date + 1)
+    dates = get_dates(svc, IG_SHEET, f"'Instagram投稿毎データ'!{c}4:{c}1000")
     weekly_posts: dict[str, list[dict]] = {}
     today = datetime.now(JST).replace(hour=0, minute=0, second=0, microsecond=0)
-    for r in rows:
-        d = parse_date(cell(r, c_date))
+    for r, d in zip(rows, dates):
         if not d or d > today:  # 未来のキュー行は数えない
             continue
         weekly_posts.setdefault(week_key(monday_of(d)), []).append({"cta": cell(r, c_cta)})
 
     khdr = get_values(svc, KPI_SHEET, "A1:BF3")
     k_list = find_col(khdr, ["リスト数"])
-    krows = get_values(svc, KPI_SHEET, "A1700:BF2200")
+    krows = get_values(svc, KPI_SHEET, KPI_ROWS)
+    kdates = get_dates(svc, KPI_SHEET, KPI_DATES)
     weekly_list: dict[str, float] = {}
-    for r in krows:
-        d = parse_date(str(cell(r, 0)).split(" ")[0])
+    for r, d in zip(krows, kdates):
         if not d or d > today:
             continue
         v = parse_num(cell(r, k_list))
@@ -702,11 +718,11 @@ def sync_ig_partial(svc, dry_run: bool) -> None:
             weekly_list[wk] = weekly_list.get(wk, 0) + v
 
     existing = get_values(svc, WEEKLY_SHEET, f"'{IG_TAB}'!A{DATA_START_ROW}:AG1000")
+    starts = get_dates(svc, WEEKLY_SHEET, f"'{IG_TAB}'!A{DATA_START_ROW}:A1000")
     updates = []
     filled_h, filled_ag = 0, 0
-    for i, r in enumerate(existing):
+    for i, (r, d) in enumerate(zip(existing, starts)):
         rownum = DATA_START_ROW + i
-        d = parse_date(cell(r, 0))
         if not d or d > today:
             continue
         wk = week_key(d)
@@ -790,6 +806,8 @@ def week_range(now: datetime) -> tuple[datetime, datetime, datetime, datetime]:
 def analyze_ig(svc, last_mon, this_mon, prev_mon) -> tuple[str, dict]:
     hdr = get_values(svc, IG_SHEET, "'Instagram投稿毎データ'!A1:CT3")
     rows = get_values(svc, IG_SHEET, "'Instagram投稿毎データ'!A4:CT1000")
+    c = col_letter((find_col(hdr, ["投稿日", "日付"]) or 0) + 1)
+    dates = get_dates(svc, IG_SHEET, f"'Instagram投稿毎データ'!{c}4:{c}1000")
     col = {
         "date": find_col(hdr, ["投稿日", "日付"]) or 0,
         "num": find_col(hdr, ["番号", "No"]),
@@ -805,8 +823,7 @@ def analyze_ig(svc, last_mon, this_mon, prev_mon) -> tuple[str, dict]:
 
     def bucket(start, end):
         out = []
-        for r in rows:
-            d = parse_date(r[col["date"]]) if len(r) > col["date"] else None
+        for r, d in zip(rows, dates):
             if not d or not (start <= d < end):
                 continue
             met = {
@@ -1035,12 +1052,12 @@ def analyze_funnel(svc, last_mon, this_mon, prev_mon) -> tuple[str, dict]:
     hdr = get_values(svc, KPI_SHEET, "A1:BF3")
     col_list = find_col(hdr, ["リスト数"])
     col_gift = find_col(hdr, ["プレゼント受取数"])
-    rows = get_values(svc, KPI_SHEET, "A1700:BF2200")
+    rows = get_values(svc, KPI_SHEET, KPI_ROWS)
+    dates = get_dates(svc, KPI_SHEET, KPI_DATES)
 
     def wsum(start, end, ci):
         total, days = 0, 0
-        for r in rows:
-            d = parse_date(str(r[0]).split(" ")[0]) if r else None
+        for r, d in zip(rows, dates):
             if d and start <= d < end:
                 v = parse_num(r[ci]) if ci is not None and len(r) > ci else None
                 if v is not None:
